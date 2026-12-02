@@ -699,6 +699,16 @@ struct VulkanSwapchainKHRInfo : public VulkanObjectInfo<VkSwapchainKHR>
     uint32_t                     image_array_layers{ 0 };
     VkImageUsageFlags            image_usage{ 0 };
     VkSharingMode                image_sharing_mode{ VK_SHARING_MODE_EXCLUSIVE };
+
+    // Whether the replay swapchain was created with VK_SWAPCHAIN_CREATE_PRESENT_ID_2_BIT_KHR and
+    // VK_SWAPCHAIN_CREATE_PRESENT_WAIT_2_BIT_KHR. Replay drops a captured flag the replay device or surface does not
+    // support, e.g. a headless surface.
+    bool present_id2_enabled{ false };
+    bool present_wait2_enabled{ false };
+
+    // Highest present ID (VkPresentIdKHR or VkPresentId2KHR) that replay has presented to this swapchain. A present
+    // wait for a higher ID can never complete, e.g. a trimmed capture waits for an ID presented before its first frame.
+    uint64_t last_present_id{ 0 };
 };
 
 struct VulkanValidationCacheEXTInfo : public VulkanObjectInfo<VkValidationCacheEXT>
