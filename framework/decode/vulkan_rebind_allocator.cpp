@@ -653,13 +653,39 @@ void VulkanRebindAllocator::FreeMemory(VkDeviceMemory               memory,
     }
 }
 
+// Images and tensors have an implementation-defined memory layout, so the application cannot address their
+// bytes individually. Buffers are linear: each byte is the application's.
+static bool HasOpaqueMemoryLayout(VkObjectType object_type)
+{
+    return object_type == VK_OBJECT_TYPE_IMAGE || object_type == VK_OBJECT_TYPE_TENSOR_ARM;
+}
+
+// True if an opaque resource at [opaque_local, opaque_local + opaque_footprint) in the capture, which needs
+// opaque_replay_size bytes at replay, grows onto any of the bytes [bytes_local, bytes_local + bytes_size).
+static bool GrowsOntoBytes(VkDeviceSize opaque_local,
+                           VkDeviceSize opaque_footprint,
+                           VkDeviceSize opaque_replay_size,
+                           VkDeviceSize bytes_local,
+                           VkDeviceSize bytes_size)
+{
+    if (opaque_replay_size <= opaque_footprint)
+    {
+        return false;
+    }
+
+    const VkDeviceSize growth_begin = opaque_local + opaque_footprint;
+    const VkDeviceSize growth_end   = opaque_local + opaque_replay_size;
+    return growth_begin < bytes_local + bytes_size && bytes_local < growth_end;
+}
+
 VulkanRebindAllocator::VmaMemoryInfo*
 VulkanRebindAllocator::FindAliasedMemoryInfo(const MemoryAllocInfo&      memory_alloc_info,
                                              VkDeviceSize                memory_offset,
                                              VkDeviceSize                footprint,
                                              const VkMemoryRequirements& replay_req,
                                              bool                        requires_dedicated_allocation,
-                                             bool                        prefers_dedicated_allocation)
+                                             bool                        prefers_dedicated_allocation,
+                                             VkObjectType                object_type)
 {
     // Without a captured byte-extent we cannot test overlap (e.g. a size-0 image with no
     // create_size proxy); fall back to the per-resource path.
@@ -756,7 +782,8 @@ VulkanRebindAllocator::FindAliasedMemoryInfo(const MemoryAllocInfo&      memory_
         }
 
         // avoid unintended aliasing
-        if (OverlapsUnaliasedResource(memory_alloc_info, existing, memory_offset, footprint, local, replay_req.size))
+        if (OverlapsUnaliasedResource(
+                memory_alloc_info, existing, memory_offset, footprint, local, replay_req.size, object_type))
         {
             return nullptr;
         }
@@ -767,13 +794,16 @@ VulkanRebindAllocator::FindAliasedMemoryInfo(const MemoryAllocInfo&      memory_
 }
 
 // True if placing a resource at [local, local + replay_size) inside `allocation` would overlap a
-// resource already bound there whose *captured* range is disjoint from [memory_offset, +footprint).
+// resource already bound there whose *captured* range is disjoint from [memory_offset, +footprint), or
+// would let an opaque resource that grew at replay cover bytes of an aliased buffer it did not cover in
+// the capture.
 bool VulkanRebindAllocator::OverlapsUnaliasedResource(const MemoryAllocInfo& memory_alloc_info,
                                                       const VmaMemoryInfo*   allocation,
                                                       VkDeviceSize           memory_offset,
                                                       VkDeviceSize           footprint,
                                                       VkDeviceSize           local,
-                                                      VkDeviceSize           replay_size) const
+                                                      VkDeviceSize           replay_size,
+                                                      VkObjectType           object_type) const
 {
     const VkDeviceSize base = allocation->offset_from_original_device_memory;
 
@@ -793,7 +823,36 @@ bool VulkanRebindAllocator::OverlapsUnaliasedResource(const MemoryAllocInfo& mem
 
         if (memory_offset < other.offset + other.footprint && other.offset < memory_offset + footprint)
         {
-            continue; // they aliased in the capture too: this is the share being reproduced
+            // They aliased in the capture too: this is the share being reproduced. Two buffers, or two opaque
+            // resources, may overlap by more at replay: a buffer never addresses its padding, and opaque
+            // resources that alias conflict as a whole anyway. But a buffer's bytes are the application's,
+            // so an opaque resource that needs more memory at replay must not grow onto buffer bytes it
+            // did not cover in the capture. The application may keep live data there, e.g. DXVK binds
+            // images into the gaps of a VkBuffer that spans a whole memory chunk and sub-allocates the rest.
+            // A bound resource is in original_objects from its successful bind until it is destroyed.
+            const auto other_object = memory_alloc_info.original_objects.find(other.object_handle);
+            const bool opaque       = HasOpaqueMemoryLayout(object_type);
+            const bool other_opaque = (other_object != memory_alloc_info.original_objects.end()) &&
+                                      HasOpaqueMemoryLayout(other_object->second->object_type);
+            if (opaque == other_opaque)
+            {
+                continue;
+            }
+
+            const bool grows_onto_buffer =
+                opaque ? GrowsOntoBytes(local, footprint, replay_size, other_local, other.footprint)
+                       : GrowsOntoBytes(other_local, other.footprint, other.replay_size, local, footprint);
+            if (!grows_onto_buffer)
+            {
+                continue;
+            }
+
+            GFXRECON_LOG_WARNING("Rebind aliasing: an image or tensor needs %" PRIu64 " bytes at replay instead of the "
+                                 "captured %" PRIu64 " and would cover bytes of the buffer it aliases that it did not "
+                                 "cover in the capture. cannot reproduce the share.",
+                                 opaque ? replay_size : other.replay_size,
+                                 opaque ? footprint : other.footprint);
+            return true;
         }
 
         GFXRECON_LOG_WARNING("Rebind aliasing: replay extent [%" PRIu64 ", %" PRIu64 ") would overlap resource %" PRIu64
@@ -1019,8 +1078,13 @@ VulkanRebindAllocator::FindAliasingGroupMemoryInfo(const ResourceAllocInfo&    r
     }
 
     // avoid unintended overlap due to larger memory-sizes during replay
-    if (footprint != 0 && OverlapsUnaliasedResource(
-                              memory_alloc_info, group->allocation, memory_offset, footprint, local, replay_req.size))
+    if (footprint != 0 && OverlapsUnaliasedResource(memory_alloc_info,
+                                                    group->allocation,
+                                                    memory_offset,
+                                                    footprint,
+                                                    local,
+                                                    replay_req.size,
+                                                    resource_alloc_info.object_type))
     {
         return reject();
     }
@@ -1106,7 +1170,8 @@ VulkanRebindAllocator::AllocateMemoryForBuffer(VkBuffer                         
                                                        footprint,
                                                        replay_req,
                                                        requires_dedicated_allocation,
-                                                       prefers_dedicated_allocation))
+                                                       prefers_dedicated_allocation,
+                                                       resource_alloc_info.object_type))
     {
         memory_alloc_info.bound_ranges.push_back(
             { VK_HANDLE_TO_UINT64(buffer), memory_offset, footprint, aliased, replay_req.size });
@@ -1479,7 +1544,8 @@ VkResult VulkanRebindAllocator::AllocateMemoryForImage(VkImage                  
                                                        footprint,
                                                        replay_req,
                                                        requires_dedicated_allocation,
-                                                       prefers_dedicated_allocation))
+                                                       prefers_dedicated_allocation,
+                                                       resource_alloc_info.object_type))
     {
         memory_alloc_info.bound_ranges.push_back(
             { VK_HANDLE_TO_UINT64(image), memory_offset, footprint, aliased, replay_req.size });
@@ -4350,7 +4416,8 @@ VulkanRebindAllocator::AllocateMemoryForTensor(VkTensorARM                      
                                                        footprint,
                                                        replay_req,
                                                        requires_dedicated_allocation,
-                                                       prefers_dedicated_allocation))
+                                                       prefers_dedicated_allocation,
+                                                       resource_alloc_info.object_type))
     {
         memory_alloc_info.bound_ranges.push_back(
             { VK_HANDLE_TO_UINT64(tensor), memory_offset, footprint, aliased, replay_req.size });
