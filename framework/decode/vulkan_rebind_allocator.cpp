@@ -711,14 +711,15 @@ VulkanRebindAllocator::FindAliasedMemoryInfo(const MemoryAllocInfo&      memory_
         VmaMemoryInfo*     existing = range.vma_mem_info;
         const VkDeviceSize base     = existing->offset_from_original_device_memory;
 
-        // VMA 'can' create dedicated blocks with neither 'prefers/requires dedicated' flag set.
-        // -> query the VMA-allocation
+        // Memory is only tied to its resource if the driver asked for a dedicated allocation and VMA made one. Blocks
+        // VMA makes dedicated on its own carry no VkMemoryDedicatedAllocateInfo and can be shared.
         VmaAllocationInfo2 existing_info{};
         if (existing->allocation != VK_NULL_HANDLE)
         {
             vmaGetAllocationInfo2(allocator_, existing->allocation, &existing_info);
         }
-        if (existing_info.dedicatedMemory == VK_TRUE)
+        if (existing_info.dedicatedMemory == VK_TRUE &&
+            (existing->requires_dedicated_allocation || existing->prefers_dedicated_allocation))
         {
             GFXRECON_LOG_WARNING("Rebind aliasing: the aliased resource holds a dedicated allocation at replay. "
                                  "cannot reproduce the share.");
@@ -1209,11 +1210,26 @@ VulkanRebindAllocator::AllocateMemoryForBuffer(VkBuffer                         
 
     // Mark vma's api calls as synthesized
     util::MarkInjectedCommandsHelper injected;
-    auto                             result =
-        vmaAllocateMemoryForBuffer(allocator_, buffer, &create_info, &mem_info.allocation, &mem_info.allocation_info);
+
+    // Only name the buffer if the driver asks for a dedicated allocation. VMA would otherwise tie large allocations to
+    // it through VkMemoryDedicatedAllocateInfo, and resources aliasing the buffer could not share its memory.
+    const bool is_dedicated = requires_dedicated_allocation || prefers_dedicated_allocation;
+    auto       result       = allocator_->AllocateMemory(replay_req,
+                                                         requires_dedicated_allocation,
+                                                         prefers_dedicated_allocation,
+                                                         is_dedicated ? buffer : VK_NULL_HANDLE,
+                                                         VK_NULL_HANDLE,
+                                                         VmaBufferImageUsage::UNKNOWN,
+                                                         nullptr,
+                                                         create_info,
+                                                         VMA_SUBALLOCATION_TYPE_BUFFER,
+                                                         1,
+                                                         &mem_info.allocation);
 
     if (result >= 0)
     {
+        allocator_->GetAllocationInfo(mem_info.allocation, &mem_info.allocation_info);
+
         memory_alloc_info.vma_mem_infos.emplace_back(std::make_unique<VmaMemoryInfo>(mem_info));
         *vma_mem_info = memory_alloc_info.vma_mem_infos.back().get();
         memory_alloc_info.bound_ranges.push_back(
@@ -1585,11 +1601,26 @@ VkResult VulkanRebindAllocator::AllocateMemoryForImage(VkImage                  
 
     // Mark vma's api calls as synthesized
     util::MarkInjectedCommandsHelper injected;
-    auto                             result =
-        vmaAllocateMemoryForImage(allocator_, image, &create_info, &mem_info.allocation, &mem_info.allocation_info);
+
+    // Only name the image if the driver asks for a dedicated allocation. VMA would otherwise tie large allocations to
+    // it through VkMemoryDedicatedAllocateInfo, and resources aliasing the image could not share its memory.
+    const bool is_dedicated = requires_dedicated_allocation || prefers_dedicated_allocation;
+    auto       result       = allocator_->AllocateMemory(replay_req,
+                                                         requires_dedicated_allocation,
+                                                         prefers_dedicated_allocation,
+                                                         VK_NULL_HANDLE,
+                                                         is_dedicated ? image : VK_NULL_HANDLE,
+                                                         VmaBufferImageUsage::UNKNOWN,
+                                                         nullptr,
+                                                         create_info,
+                                                         VMA_SUBALLOCATION_TYPE_IMAGE_UNKNOWN,
+                                                         1,
+                                                         &mem_info.allocation);
 
     if (result >= 0)
     {
+        allocator_->GetAllocationInfo(mem_info.allocation, &mem_info.allocation_info);
+
         memory_alloc_info.vma_mem_infos.emplace_back(std::make_unique<VmaMemoryInfo>(mem_info));
         *vma_mem_info = memory_alloc_info.vma_mem_infos.back().get();
         memory_alloc_info.bound_ranges.push_back(
@@ -3205,17 +3236,19 @@ VkResult VulkanRebindAllocator::VmaAllocateMemory(MemoryAllocInfo&            me
         suballoc_type = VmaSuballocationType::VMA_SUBALLOCATION_TYPE_IMAGE_UNKNOWN;
     }
 
-    auto result = allocator_->AllocateMemory(replay_mem_req,
-                                             requires_dedicated_allocation,
-                                             prefers_dedicated_allocation,
-                                             dedicated_buffer,
-                                             dedicated_image,
-                                             VmaBufferImageUsage::UNKNOWN,
-                                             nullptr,
-                                             create_info,
-                                             suballoc_type,
-                                             1,
-                                             &mem_info.allocation);
+    // As in AllocateMemoryForBuffer: only tie the memory to the resource if the driver asks for it.
+    const bool is_dedicated = requires_dedicated_allocation || prefers_dedicated_allocation;
+    auto       result       = allocator_->AllocateMemory(replay_mem_req,
+                                                         requires_dedicated_allocation,
+                                                         prefers_dedicated_allocation,
+                                                         is_dedicated ? dedicated_buffer : VK_NULL_HANDLE,
+                                                         is_dedicated ? dedicated_image : VK_NULL_HANDLE,
+                                                         VmaBufferImageUsage::UNKNOWN,
+                                                         nullptr,
+                                                         create_info,
+                                                         suballoc_type,
+                                                         1,
+                                                         &mem_info.allocation);
     if (result >= 0)
     {
         allocator_->GetAllocationInfo(mem_info.allocation, &mem_info.allocation_info);
@@ -3648,20 +3681,10 @@ bool VulkanRebindAllocator::FindVmaMemoryInfo(MemoryAllocInfo&               mem
 
     for (auto& mem_info : memory_alloc_info.vma_mem_infos)
     {
+        // is_compatible also rejects memory that is dedicated to one resource.
         if (!mem_info->is_compatible(original_offset, capture_mem_req, replay_mem_req, alc_create_info))
         {
             continue;
-        }
-
-        // VMA can make a block dedicated on its own, so the memory may hold only the resource it was made for.
-        if (mem_info->allocation != VK_NULL_HANDLE)
-        {
-            VmaAllocationInfo2 allocation_info{};
-            vmaGetAllocationInfo2(allocator_, mem_info->allocation, &allocation_info);
-            if (allocation_info.dedicatedMemory == VK_TRUE)
-            {
-                continue;
-            }
         }
 
         // The resources still bound to the block may not be the ones it was created for. No warning: a reject in

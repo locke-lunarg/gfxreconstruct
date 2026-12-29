@@ -116,8 +116,9 @@ struct FakeDevice
 {
     uint32_t     memory_type_bits{ kAllUnprotectedTypes };
     bool         image_requires_dedicated{ false };
-    VkDeviceSize image_size{ kImageSize };           // Replay size of every image.
-    VkDeviceSize image_alignment{ kImageAlignment }; // Replay alignment of every image.
+    VkBuffer     buffer_requires_dedicated{ VK_NULL_HANDLE }; // The one buffer that requires dedicated memory.
+    VkDeviceSize image_size{ kImageSize };                    // Replay size of every image.
+    VkDeviceSize image_alignment{ kImageAlignment };          // Replay alignment of every image.
 
     std::vector<VkDataGraphPipelineSessionBindPointRequirementARM> session_bind_points;
     VkDeviceSize                                                   session_memory_size{ 4096 };
@@ -279,6 +280,15 @@ VKAPI_ATTR void VKAPI_CALL FakeGetBufferMemoryRequirements2(VkDevice,
                                                             VkMemoryRequirements2*                 requirements)
 {
     FakeGetBufferMemoryRequirements(VK_NULL_HANDLE, info->buffer, &requirements->memoryRequirements);
+
+    auto dedicated = reinterpret_cast<VkMemoryDedicatedRequirements*>(const_cast<VkBaseOutStructure*>(
+        FindInChain(requirements->pNext, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS)));
+    if (dedicated != nullptr)
+    {
+        const bool is_required                 = (info->buffer == g_fake->buffer_requires_dedicated);
+        dedicated->requiresDedicatedAllocation = is_required ? VK_TRUE : VK_FALSE;
+        dedicated->prefersDedicatedAllocation  = dedicated->requiresDedicatedAllocation;
+    }
 }
 
 VKAPI_ATTR void VKAPI_CALL FakeGetImageMemoryRequirements2(VkDevice,
@@ -1147,8 +1157,9 @@ TEST_CASE("Rebind keeps a resource off the bytes of a resource still bound after
     CHECK_FALSE(SharesBytes(fake.BindOf(VK_HANDLE_TO_UINT64(newcomer)), kGrownSize, inner_bind, kInnerSize));
 }
 
-TEST_CASE("Rebind binds no other buffer into memory that VMA made dedicated", "[rebind]")
+TEST_CASE("Rebind shares large memory with an aliasing buffer unless the driver asks for dedicated memory", "[rebind]")
 {
+    // The outer resource is over half of VMA's block size, so VMA always gives it its own device memory.
     constexpr VkDeviceSize kOuterSize   = VkDeviceSize{ 32 } << 20;
     constexpr VkDeviceSize kInnerOffset = 4096;
     constexpr VkDeviceSize kInnerSize   = 4096;
@@ -1157,25 +1168,61 @@ TEST_CASE("Rebind binds no other buffer into memory that VMA made dedicated", "[
         { VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME, VK_KHR_DEDICATED_ALLOCATION_EXTENSION_NAME });
     FakeDevice& fake = fixture.fake();
 
-    // The outer buffer is over half of VMA's block size, so VMA makes its memory dedicated by itself.
-    const VkBufferUsageFlags usage       = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-    ResourceData             outer_data  = 0;
-    ResourceData             inner_data  = 0;
-    MemoryData               memory_data = 0;
-    VkBuffer                 outer       = fixture.CreateBuffer(kOuterSize, usage, &outer_data);
-    VkBuffer                 inner       = fixture.CreateBuffer(kInnerSize, usage, &inner_data);
-    VkDeviceMemory           memory      = fixture.AllocateMemory(kOuterSize, kCaptureDeviceLocal, &memory_data);
+    const VkBufferUsageFlags usage           = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    ResourceData             outer_data      = 0;
+    ResourceData             inner_data      = 0;
+    MemoryData               memory_data     = 0;
+    VkMemoryPropertyFlags    bind_properties = 0;
+    VkBuffer                 inner           = fixture.CreateBuffer(kInnerSize, usage, &inner_data);
+    VkDeviceMemory           memory          = fixture.AllocateMemory(kOuterSize, kCaptureDeviceLocal, &memory_data);
 
-    VkMemoryPropertyFlags bind_properties = 0;
-    REQUIRE(fixture.allocator().BindBufferMemory(outer, memory, 0, outer_data, memory_data, &bind_properties) ==
-            VK_SUCCESS);
-    REQUIRE(fixture.allocator().BindBufferMemory(
-                inner, memory, kInnerOffset, inner_data, memory_data, &bind_properties) == VK_SUCCESS);
+    SECTION("outer buffer without a dedicated request")
+    {
+        VkBuffer outer = fixture.CreateBuffer(kOuterSize, usage, &outer_data);
+        REQUIRE(fixture.allocator().BindBufferMemory(outer, memory, 0, outer_data, memory_data, &bind_properties) ==
+                VK_SUCCESS);
+        REQUIRE(fixture.allocator().BindBufferMemory(
+                    inner, memory, kInnerOffset, inner_data, memory_data, &bind_properties) == VK_SUCCESS);
 
-    const BindRecord outer_bind = fake.BindOf(VK_HANDLE_TO_UINT64(outer));
-    const BindRecord inner_bind = fake.BindOf(VK_HANDLE_TO_UINT64(inner));
-    REQUIRE(fake.AllocationOf(outer_bind.memory).dedicated_buffer == outer);
-    CHECK(inner_bind.memory != outer_bind.memory);
+        const BindRecord outer_bind = fake.BindOf(VK_HANDLE_TO_UINT64(outer));
+        const BindRecord inner_bind = fake.BindOf(VK_HANDLE_TO_UINT64(inner));
+        CHECK(fake.AllocationOf(outer_bind.memory).dedicated_buffer == VK_NULL_HANDLE);
+        CHECK(inner_bind.memory == outer_bind.memory);
+        CHECK(inner_bind.offset == outer_bind.offset + kInnerOffset);
+    }
+
+    SECTION("outer image without a dedicated request")
+    {
+        fake.image_size = kOuterSize;
+        VkImage outer =
+            fixture.CreateImage(VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT, &outer_data, kOuterSize);
+        REQUIRE(fixture.allocator().BindImageMemory(outer, memory, 0, outer_data, memory_data, &bind_properties) ==
+                VK_SUCCESS);
+        REQUIRE(fixture.allocator().BindBufferMemory(
+                    inner, memory, kInnerOffset, inner_data, memory_data, &bind_properties) == VK_SUCCESS);
+
+        const BindRecord outer_bind = fake.BindOf(VK_HANDLE_TO_UINT64(outer));
+        const BindRecord inner_bind = fake.BindOf(VK_HANDLE_TO_UINT64(inner));
+        CHECK(fake.AllocationOf(outer_bind.memory).dedicated_image == VK_NULL_HANDLE);
+        CHECK(inner_bind.memory == outer_bind.memory);
+        CHECK(inner_bind.offset == outer_bind.offset + kInnerOffset);
+    }
+
+    // VUID-vkBindBufferMemory-memory-01508: dedicated memory may only be bound to the buffer it was allocated for.
+    SECTION("outer buffer that requires dedicated memory")
+    {
+        VkBuffer outer                 = fixture.CreateBuffer(kOuterSize, usage, &outer_data);
+        fake.buffer_requires_dedicated = outer;
+        REQUIRE(fixture.allocator().BindBufferMemory(outer, memory, 0, outer_data, memory_data, &bind_properties) ==
+                VK_SUCCESS);
+        REQUIRE(fixture.allocator().BindBufferMemory(
+                    inner, memory, kInnerOffset, inner_data, memory_data, &bind_properties) == VK_SUCCESS);
+
+        const BindRecord outer_bind = fake.BindOf(VK_HANDLE_TO_UINT64(outer));
+        const BindRecord inner_bind = fake.BindOf(VK_HANDLE_TO_UINT64(inner));
+        REQUIRE(fake.AllocationOf(outer_bind.memory).dedicated_buffer == outer);
+        CHECK(inner_bind.memory != outer_bind.memory);
+    }
 }
 
 TEST_CASE("Rebind frees every device memory it allocated", "[rebind]")

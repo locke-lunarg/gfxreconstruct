@@ -754,8 +754,9 @@ class VulkanRebindAllocator : public VulkanResourceAllocator
                                     const ResourceAllocInfo&       resource_alloc_info,
                                     VmaMemoryInfo**                vma_mem_info);
 
-    // Finds an allocation this resource can reuse at its captured offset. Skips blocks VMA made dedicated, and blocks
-    // where the resource would overlap a bound resource it does not alias in the capture (footprint 0: not checked).
+    // Finds an allocation this resource can reuse at its captured offset. Skips memory dedicated to one resource, and
+    // blocks where the resource would overlap a bound resource it does not alias in the capture (footprint 0: not
+    // checked).
     bool FindVmaMemoryInfo(MemoryAllocInfo&               memory_alloc_info,
                            VkDeviceSize                   original_offset,
                            const VkMemoryRequirements&    capture_mem_req,
